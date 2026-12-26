@@ -4,6 +4,9 @@
 Futtatás a repó gyökeréből:
     python3 tools/update_inventory.py          # frissít
     python3 tools/update_inventory.py --dry    # csak megmutatja, mi változna
+    python3 tools/update_inventory.py --from ~/Downloads/items.json
+        # böngészőből mentett terméklistából dolgozik; akkor kell, ha a Vinted
+        # robotszűrője (403) nem engedi át a szkriptet. Több oldal = több fájl.
 
 Mit csinál:
   * lekéri a profil aktuális termékeit (nyilvános Vinted API, anonim munkamenet),
@@ -22,7 +25,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
+from http.client import IncompleteRead
 from http.cookiejar import CookieJar
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -36,29 +41,89 @@ CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
 OG_PHOTOS = ['10704519528', '7414054845', '10678968485', '7945715899']
 NOT_BABY = re.compile(r'női|férfi|könyv|csizma|alkalmi', re.I)
 DRY = '--dry' in sys.argv
+FILES = [os.path.expanduser(a) for a in sys.argv[sys.argv.index('--from') + 1:]
+         if not a.startswith('--')] if '--from' in sys.argv else None
+
+
+def wardrobe_url(page):
+    return (f'https://www.vinted.hu/api/v2/wardrobe/{MEMBER_ID}/items'
+            f'?page={page}&per_page=96&order=relevance')
+
+
+def read_url(op, req):
+    """Letöltés; a félbeszakadt választ legfeljebb háromszor kéri le."""
+    for attempt in range(3):
+        try:
+            return op.open(req, timeout=30).read()
+        except IncompleteRead:
+            if attempt == 2:
+                raise
+            time.sleep(5)
 
 
 def opener():
     jar = CookieJar()
     op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
     op.addheaders = list(HEADERS.items())
-    op.open('https://www.vinted.hu/', timeout=30).read()  # anonim session süti
     return op
+
+
+def start_session(op):
+    try:
+        read_url(op, 'https://www.vinted.hu/')  # anonim session süti
+    except urllib.error.HTTPError as e:
+        if e.code == 403 and e.headers.get('Cf-Mitigated') == 'challenge':
+            sys.exit('A Vinted robotszűrője megállította a szkriptet (403), semmihez nem nyúltam.\n'
+                     'Nyisd meg a saját böngésződben, és mentsd el .json fájlként:\n  '
+                     + wardrobe_url(1) + '\nMajd: python3 tools/update_inventory.py --from <fájl>')
+        raise
 
 
 def fetch_wardrobe(op):
     items, page = [], 1
     while True:
-        url = (f'https://www.vinted.hu/api/v2/wardrobe/{MEMBER_ID}/items'
-               f'?page={page}&per_page=96&order=relevance')
-        req = urllib.request.Request(url, headers={'Accept': 'application/json'})
-        data = json.loads(op.open(req, timeout=30).read())
+        req = urllib.request.Request(wardrobe_url(page), headers={'Accept': 'application/json'})
+        data = json.loads(read_url(op, req))
         items += data['items']
         pg = data.get('pagination') or {}
         if page >= pg.get('total_pages', 1):
             return items
         page += 1
         time.sleep(1)
+
+
+def load_wardrobe(paths):
+    """Böngészőből mentett API-válasz(ok). Hiányos listával nem dolgozik, mert
+    a hiányzó termékeket eladottnak hinné, és levenné az oldalról."""
+    if not paths:
+        sys.exit('A --from után add meg a mentett fájl(oka)t.')
+    by_id, pages, total_pages, total = {}, set(), 1, None
+    for path in paths:
+        try:
+            data = json.load(open(path, encoding='utf-8'))
+            items, pg = data['items'], data['pagination']
+            pages.add(pg['current_page'])
+            total_pages, total = pg['total_pages'], pg['total_entries']
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            sys.exit(f'Nem használható terméklista: {path} ({e!r})')
+        print('Mentett lista:', path, time.strftime('(%Y-%m-%d %H:%M)', time.localtime(os.path.getmtime(path))))
+        for i in items:
+            owner = i.get('user_id') or (i.get('user') or {}).get('id')
+            if owner is not None and str(owner) != MEMBER_ID:
+                sys.exit(f'Ez nem a Babaholmi profil listája: {path}')
+            by_id[str(i['id'])] = i
+    missing = sorted(set(range(1, total_pages + 1)) - pages)
+    if missing:
+        sys.exit('Hiányos lista, ezek az oldalak is kellenek:' + ''.join('\n  ' + wardrobe_url(p) for p in missing))
+    if not by_id or len(by_id) != total:
+        sys.exit(f'Hiányos lista: {len(by_id)} termék van meg a(z) {total} helyett.')
+    return list(by_id.values())
+
+
+def photo_url(item):
+    photos = item.get('photos') or []
+    main = next((p for p in photos if p.get('is_main')), photos[0] if photos else {})
+    return main.get('url')
 
 
 def norm_cond(status):
@@ -88,12 +153,14 @@ def write_raw(html, start, end, rows):
     return html[:start] + '\n'.join(body) + html[end:]
 
 
-def download_photo(op, item_id):
-    html = op.open('https://www.vinted.hu/items/' + item_id, timeout=30).read().decode('utf-8', 'ignore')
-    m = re.search(r'<meta property="og:image" content="([^"]+)"', html)
-    if not m:
-        raise RuntimeError('nincs og:image')
-    raw = op.open(m.group(1).replace('&amp;', '&'), timeout=30).read()
+def download_photo(op, item_id, url):
+    if not url:  # ha a listában nincs fotó, a termékoldalról vesszük
+        html = read_url(op, 'https://www.vinted.hu/items/' + item_id).decode('utf-8', 'ignore')
+        m = re.search(r'<meta property="og:image" content="([^"]+)"', html)
+        if not m:
+            raise RuntimeError('nincs og:image')
+        url = m.group(1).replace('&amp;', '&')
+    raw = read_url(op, url)
     with tempfile.NamedTemporaryFile(suffix='.img', delete=False) as f:
         f.write(raw)
     try:
@@ -134,7 +201,12 @@ def main():
     known = {r[0]: r for r in rows}
 
     op = opener()
-    live = [i for i in fetch_wardrobe(op)
+    if FILES is None:
+        start_session(op)
+        wardrobe = fetch_wardrobe(op)
+    else:
+        wardrobe = load_wardrobe(FILES)
+    live = [i for i in wardrobe
             if not (i.get('is_closed') or i.get('is_reserved') or i.get('is_hidden') or i.get('is_draft'))]
     live_by_id = {str(i['id']): i for i in live}
 
@@ -188,7 +260,7 @@ def main():
             continue
         for attempt in range(3):
             try:
-                download_photo(op, r[0])
+                download_photo(op, r[0], photo_url(live_by_id[r[0]]))
                 break
             except Exception as e:  # 429 esetén várunk és újrapróbáljuk
                 time.sleep(30 * (attempt + 1))
